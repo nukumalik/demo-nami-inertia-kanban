@@ -1,0 +1,86 @@
+export type PublicUser = {
+  id!: int
+  name: string
+  email: string
+}
+
+export type StoredUser = {
+  id!: int
+  name: string
+  email: string
+  password_hash: string
+}
+
+export type Flash = {
+  kind: string
+  message: string
+}
+
+export type Filters = {
+  status: string
+  q: string
+}
+
+export type Counts = {
+  todo: int
+  doing: int
+  done: int
+  total: int
+}
+
+export type Issue = {
+  id!: int
+  user_id!: int
+  title: string
+  description: string
+  status: string
+  priority: string
+  position: int
+  attachment_name: string?
+  attachment_path: string?
+  created_at: int
+  updated_at: int
+}
+
+export type AuthPageProps = {
+  csrfToken: string
+  flash?: Flash
+  error?: string
+  email?: string
+  name?: string
+}
+
+export type BoardPageProps = {
+  auth: PublicUser
+  csrfToken: string
+  flash?: Flash
+  issues: Issue[]
+  filters: Filters
+  counts: Counts
+}
+
+export type LoginPayload = {
+  email: string
+  password: string
+}
+
+export type RegisterPayload = {
+  name: string
+  email: string
+  password: string
+}
+
+export type UpdateIssuePayload = {
+  title?: string
+  description?: string
+  priority?: string
+  status?: string
+  position?: int
+}
+
+export type CreateIssueJsonPayload = {
+  title: string
+  description?: string
+  status?: string
+  priority?: string
+}

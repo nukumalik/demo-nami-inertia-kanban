@@ -1,0 +1,642 @@
+import { println, eprintln } from "std/io"
+import { env, exit } from "std/os"
+import { parseFlags, has } from "std/cli"
+import { remove } from "std/fs"
+import { now } from "std/time"
+import { decode, encode } from "std/json"
+import { randomHex } from "std/crypto"
+import { serveWithOptions, ServeOptions, HttpRequest, HttpResponse, json, status, parseQuery, parseForm, parseMultipart } from "std/http"
+
+import { PublicUser, Flash, LoginPayload, RegisterPayload, UpdateIssuePayload, CreateIssueJsonPayload } from "./types.nm"
+import { fsMkdirP, dbOpen, dbClose, dbCreateUser, dbCreateIssue, dbUpdateAndReorderIssue, dbGetIssueAttachment, dbDeleteIssue, dbFindUserByEmail, dbListIssuesJson, dbCountsJson, dbSeedDemoIfNeeded } from "./db.nm"
+import { getHeaderCI, hashPassword, verifyPassword, createSessionCookie, clearSessionCookie, getAuthenticatedUser, getOrCreateCsrfToken, createCsrfCookie, clearCsrfCookie, verifyCsrf, createFlashCookie, clearFlashCookie, readFlashCookie } from "./auth.nm"
+import { serveStaticAsset, serveUserUpload, saveUploadedAttachment, bytesToStringLossy } from "./static.nm"
+import { AssetTags, loadManifestAssets, inertiaRespond, inertiaRedirect } from "./inertia.nm"
+
+function isValidStatus(st: string): bool {
+  return st == "todo" || st == "doing" || st == "done"
+}
+
+function isValidPriority(pr: string): bool {
+  return pr == "low" || pr == "medium" || pr == "high"
+}
+
+function extractIssueId(path: string): int {
+  if (!path.startsWith("/issues/")) {
+    return -1
+  }
+  const rest = path.slice(8, path.length)
+  if (rest == "" || rest.includes("/")) {
+    return -1
+  }
+  const idOpt = toInt(rest)
+  if (idOpt == null) {
+    return -1
+  }
+  const id = idOpt
+  if (id <= 0) {
+    return -1
+  }
+  return id
+}
+
+function jsonStrOrNull(s: string): string {
+  if (s == "") {
+    return "null"
+  }
+  return encode(s)
+}
+
+function encodeFlashJson(flash: Flash?): string {
+  if (flash == null) {
+    return "null"
+  }
+  const kindJson = encode(flash.kind)
+  const msgJson = encode(flash.message)
+  return `{"kind":${kindJson},"message":${msgJson}}`
+}
+
+function buildAuthPropsJson(csrfToken: string, flash: Flash?, errorMsg: string, email: string, name: string): string {
+  const csrfJson = encode(csrfToken)
+  const flashJson = encodeFlashJson(flash)
+  const errJson = jsonStrOrNull(errorMsg)
+  const emailJson = encode(email)
+  const nameJson = encode(name)
+  return `{"csrfToken":${csrfJson},"flash":${flashJson},"error":${errJson},"email":${emailJson},"name":${nameJson}}`
+}
+
+function buildBoardPropsJson(
+  user: PublicUser,
+  csrfToken: string,
+  flash: Flash?,
+  statusFilter: string,
+  qFilter: string
+): string {
+  const issuesJson = dbListIssuesJson(user.id, statusFilter, qFilter)
+  const countsJson = dbCountsJson(user.id)
+  const uNameJson = encode(user.name)
+  const uEmailJson = encode(user.email)
+  const csrfJson = encode(csrfToken)
+  const flashJson = encodeFlashJson(flash)
+  const statusJson = encode(statusFilter)
+  const qJson = encode(qFilter)
+  const authJson = `{"id":${user.id},"name":${uNameJson},"email":${uEmailJson}}`
+  const filtersJson = `{"status":${statusJson},"q":${qJson}}`
+  return `{"auth":${authJson},"csrfToken":${csrfJson},"flash":${flashJson},"issues":${issuesJson},"filters":${filtersJson},"counts":${countsJson}}`
+}
+
+function parseLoginInput(req: HttpRequest): [string, string] {
+  const rawCtype = getHeaderCI(req, "content-type")
+  const ctype = rawCtype.toLower()
+  if (ctype.includes("application/json")) {
+    const [payload, err] = decode<LoginPayload>(req.body)
+    if (err == null) {
+      const trimmed = payload.email.trim()
+      const lower = trimmed.toLower()
+      return [lower, payload.password]
+    }
+    return ["", ""]
+  }
+  const form = parseForm(req.body)
+  const rawEmail = form.get("email") ?? ""
+  const trimmed = rawEmail.trim()
+  const lower = trimmed.toLower()
+  const pw = form.get("password") ?? ""
+  return [lower, pw]
+}
+
+function parseRegisterInput(req: HttpRequest): [string, string, string] {
+  const rawCtype = getHeaderCI(req, "content-type")
+  const ctype = rawCtype.toLower()
+  if (ctype.includes("application/json")) {
+    const [payload, err] = decode<RegisterPayload>(req.body)
+    if (err == null) {
+      const nm = payload.name.trim()
+      const trimmed = payload.email.trim()
+      const lower = trimmed.toLower()
+      return [nm, lower, payload.password]
+    }
+    return ["", "", ""]
+  }
+  const form = parseForm(req.body)
+  const rawName = form.get("name") ?? ""
+  const nm = rawName.trim()
+  const rawEmail = form.get("email") ?? ""
+  const trimmed = rawEmail.trim()
+  const lower = trimmed.toLower()
+  const pw = form.get("password") ?? ""
+  return [nm, lower, pw]
+}
+
+function fullUrlPath(req: HttpRequest): string {
+  if (req.query != "") {
+    return `${req.path}?${req.query}`
+  }
+  return req.path
+}
+
+function handleRequest(
+  req: HttpRequest,
+  appSecret: string,
+  uploadDir: string,
+  isProd: bool,
+  assets: AssetTags
+): HttpResponse {
+  // 1. Public static Vite assets
+  if (req.method == "GET" && req.path.startsWith("/assets/")) {
+    return serveStaticAsset(req.path)
+  }
+
+  // 2. Health endpoint
+  if (req.method == "GET" && req.path == "/health") {
+    return json(200, `{"ok":true}`)
+  }
+
+  const user = getAuthenticatedUser(req, appSecret)
+  const csrfToken = getOrCreateCsrfToken(req)
+  const flash = readFlashCookie(req, appSecret)
+
+  let pageCookies: string[] = []
+  const _ck_1 = createCsrfCookie(csrfToken, isProd)
+  pageCookies.push(_ck_1)
+  if (flash != null) {
+    const _ck_2 = clearFlashCookie(isProd)
+    pageCookies.push(_ck_2)
+  }
+
+  // 3. Root redirect
+  if (req.method == "GET" && req.path == "/") {
+            let c: string[] = []
+    const _ck_3 = createCsrfCookie(csrfToken, isProd)
+    c.push(_ck_3)
+    if (user != null) {
+      return inertiaRedirect("/board", c)
+    }
+    return inertiaRedirect("/login", c)
+  }
+
+  // 4. Guest Auth Pages
+  if (req.method == "GET" && req.path == "/login") {
+    if (user != null) {
+              let c: string[] = []
+      const _ck_4 = createCsrfCookie(csrfToken, isProd)
+      c.push(_ck_4)
+      return inertiaRedirect("/board", c)
+    }
+    const props = buildAuthPropsJson(csrfToken, flash, "", "", "")
+    return inertiaRespond(req, "Auth/Login", props, "/login", assets, pageCookies)
+  }
+
+  if (req.method == "GET" && req.path == "/register") {
+    if (user != null) {
+              let c: string[] = []
+      const _ck_5 = createCsrfCookie(csrfToken, isProd)
+      c.push(_ck_5)
+      return inertiaRedirect("/board", c)
+    }
+    const props = buildAuthPropsJson(csrfToken, flash, "", "", "")
+    return inertiaRespond(req, "Auth/Register", props, "/register", assets, pageCookies)
+  }
+
+  // 5. CSRF enforcement for all mutating routes
+  if (req.method == "POST" || req.method == "PATCH" || req.method == "PUT" || req.method == "DELETE") {
+    if (!verifyCsrf(req)) {
+      return json(403, `{"error":"Invalid or missing CSRF token"}`)
+    }
+  }
+
+  // 6. POST /login
+  if (req.method == "POST" && req.path == "/login") {
+    const [email, password] = parseLoginInput(req)
+    if (email == "" || password == "") {
+      const props = buildAuthPropsJson(csrfToken, null, "Email and password are required.", email, "")
+              let c: string[] = []
+      const _ck_6 = createCsrfCookie(csrfToken, isProd)
+      c.push(_ck_6)
+      return inertiaRespond(req, "Auth/Login", props, "/login", assets, c)
+    }
+    const stored = dbFindUserByEmail(email)
+    if (stored == null) {
+      const props = buildAuthPropsJson(csrfToken, null, "Invalid email or password.", email, "")
+              let c: string[] = []
+      const _ck_7 = createCsrfCookie(csrfToken, isProd)
+      c.push(_ck_7)
+      return inertiaRespond(req, "Auth/Login", props, "/login", assets, c)
+    }
+    if (!verifyPassword(password, stored.password_hash, appSecret)) {
+      const props = buildAuthPropsJson(csrfToken, null, "Invalid email or password.", email, "")
+              let c: string[] = []
+      const _ck_8 = createCsrfCookie(csrfToken, isProd)
+      c.push(_ck_8)
+      return inertiaRespond(req, "Auth/Login", props, "/login", assets, c)
+    }
+            let c: string[] = []
+    const _ck_9 = createSessionCookie(stored.id, appSecret, isProd)
+    c.push(_ck_9)
+    const _ck_10 = createCsrfCookie(csrfToken, isProd)
+    c.push(_ck_10)
+    const _ck_11 = createFlashCookie("success", `Welcome back, ${stored.name}!`, appSecret, isProd)
+    c.push(_ck_11)
+    return inertiaRedirect("/board", c)
+  }
+
+  // 7. POST /register
+  if (req.method == "POST" && req.path == "/register") {
+    const [name, email, password] = parseRegisterInput(req)
+    if (name == "" || email == "" || password.length < 6) {
+      const props = buildAuthPropsJson(csrfToken, null, "Name, valid email, and password (min 6 chars) are required.", email, name)
+              let c: string[] = []
+      const _ck_12 = createCsrfCookie(csrfToken, isProd)
+      c.push(_ck_12)
+      return inertiaRespond(req, "Auth/Register", props, "/register", assets, c)
+    }
+    if (dbFindUserByEmail(email) != null) {
+      const props = buildAuthPropsJson(csrfToken, null, "An account with this email already exists.", email, name)
+              let c: string[] = []
+      const _ck_13 = createCsrfCookie(csrfToken, isProd)
+      c.push(_ck_13)
+      return inertiaRespond(req, "Auth/Register", props, "/register", assets, c)
+    }
+    const pwHash = hashPassword(password, appSecret)
+    const newId = dbCreateUser(email, name, pwHash, now())
+    if (newId <= 0) {
+      const props = buildAuthPropsJson(csrfToken, null, "Failed to create account. Please try again.", email, name)
+              let c: string[] = []
+      const _ck_14 = createCsrfCookie(csrfToken, isProd)
+      c.push(_ck_14)
+      return inertiaRespond(req, "Auth/Register", props, "/register", assets, c)
+    }
+            let c: string[] = []
+    const _ck_15 = createSessionCookie(newId, appSecret, isProd)
+    c.push(_ck_15)
+    const _ck_16 = createCsrfCookie(csrfToken, isProd)
+    c.push(_ck_16)
+    const _ck_17 = createFlashCookie("success", "Account created! Welcome to NamiFlow.", appSecret, isProd)
+    c.push(_ck_17)
+    return inertiaRedirect("/board", c)
+  }
+
+  // 8. POST /logout
+  if (req.method == "POST" && req.path == "/logout") {
+            let c: string[] = []
+    const _ck_18 = clearSessionCookie(isProd)
+    c.push(_ck_18)
+    const _ck_19 = clearCsrfCookie(isProd)
+    c.push(_ck_19)
+    const _ck_20 = createFlashCookie("success", "Signed out cleanly.", appSecret, isProd)
+    c.push(_ck_20)
+    return inertiaRedirect("/login", c)
+  }
+
+  // 9. Protected Routes (require authenticated user)
+  if (user == null) {
+    if (req.method == "GET" && req.path.startsWith("/uploads/")) {
+      return status(401)
+    }
+            let c: string[] = []
+    const _ck_21 = createCsrfCookie(csrfToken, isProd)
+    c.push(_ck_21)
+    return inertiaRedirect("/login", c)
+  }
+
+  // 10. GET /uploads/:file
+  if (req.method == "GET" && req.path.startsWith("/uploads/")) {
+    return serveUserUpload(uploadDir, req.path, user.id)
+  }
+
+  // 11. GET /board
+  if (req.method == "GET" && req.path == "/board") {
+    const qMap = parseQuery(req.query)
+    const rawStatusOpt = qMap.get("status") ?? ""
+    const rawStatusTrim = rawStatusOpt.trim()
+    const rawStatus = rawStatusTrim.toLower()
+    let statusFilter = ""
+    if (isValidStatus(rawStatus)) {
+      statusFilter = rawStatus
+    }
+    const rawQOpt = qMap.get("q") ?? ""
+    const qFilter = rawQOpt.trim()
+    const props = buildBoardPropsJson(user, csrfToken, flash, statusFilter, qFilter)
+    return inertiaRespond(req, "Board/Index", props, fullUrlPath(req), assets, pageCookies)
+  }
+
+  // 12. POST /issues
+  if (req.method == "POST" && req.path == "/issues") {
+    const ctypeRaw = getHeaderCI(req, "content-type")
+    const ctype = ctypeRaw.toLower()
+    let title = ""
+    let description = ""
+    let issueStatus = "todo"
+    let priority = "medium"
+    let attachName = ""
+    let attachPath = ""
+
+    if (ctype.includes("multipart/form-data")) {
+      const rawBytes = req.bodyBytes
+      if (rawBytes == null) {
+                let c: string[] = []
+        const _ck_22 = createCsrfCookie(csrfToken, isProd)
+        c.push(_ck_22)
+        const _ck_23 = createFlashCookie("error", "Missing multipart request body.", appSecret, isProd)
+        c.push(_ck_23)
+        return inertiaRedirect("/board", c)
+      }
+      const [parts, perr] = parseMultipart(ctypeRaw, rawBytes)
+      if (perr != null) {
+                let c: string[] = []
+        const _ck_24 = createCsrfCookie(csrfToken, isProd)
+        c.push(_ck_24)
+        const _ck_25 = createFlashCookie("error", `Upload error: ${perr.message}`, appSecret, isProd)
+        c.push(_ck_25)
+        return inertiaRedirect("/board", c)
+      }
+      for (const part of parts) {
+        if (part.name == "title") {
+          title = bytesToStringLossy(part.data).trim()
+        } else if (part.name == "description") {
+          description = bytesToStringLossy(part.data).trim()
+        } else if (part.name == "status") {
+          const st = bytesToStringLossy(part.data).trim().toLower()
+          if (isValidStatus(st)) {
+            issueStatus = st
+          }
+        } else if (part.name == "priority") {
+          const pr = bytesToStringLossy(part.data).trim().toLower()
+          if (isValidPriority(pr)) {
+            priority = pr
+          }
+        } else if (part.name == "attachment") {
+          const [orig, stored, uerr] = saveUploadedAttachment(uploadDir, part)
+          if (uerr != "") {
+                    let c: string[] = []
+            const _ck_26 = createCsrfCookie(csrfToken, isProd)
+            c.push(_ck_26)
+            const _ck_27 = createFlashCookie("error", uerr, appSecret, isProd)
+            c.push(_ck_27)
+            return inertiaRedirect("/board", c)
+          }
+          attachName = orig
+          attachPath = stored
+        }
+      }
+    } else if (ctype.includes("application/json")) {
+      const [payload, jerr] = decode<CreateIssueJsonPayload>(req.body)
+      if (jerr != null) {
+                let c: string[] = []
+        const _ck_28 = createCsrfCookie(csrfToken, isProd)
+        c.push(_ck_28)
+        const _ck_29 = createFlashCookie("error", "Invalid issue payload.", appSecret, isProd)
+        c.push(_ck_29)
+        return inertiaRedirect("/board", c)
+      }
+      title = payload.title.trim()
+      const descRaw = payload.description ?? ""
+      description = descRaw.trim()
+      const stRaw = payload.status ?? "todo"
+      const stTrim = stRaw.trim()
+      const st = stTrim.toLower()
+      if (isValidStatus(st)) {
+        issueStatus = st
+      }
+      const prRaw = payload.priority ?? "medium"
+      const prTrim = prRaw.trim()
+      const pr = prTrim.toLower()
+      if (isValidPriority(pr)) {
+        priority = pr
+      }
+    } else {
+      const form = parseForm(req.body)
+      const titleRaw = form.get("title") ?? ""
+      title = titleRaw.trim()
+      const descRaw = form.get("description") ?? ""
+      description = descRaw.trim()
+      const stRaw = form.get("status") ?? "todo"
+      const stTrim = stRaw.trim()
+      const st = stTrim.toLower()
+      if (isValidStatus(st)) {
+        issueStatus = st
+      }
+      const prRaw = form.get("priority") ?? "medium"
+      const prTrim = prRaw.trim()
+      const pr = prTrim.toLower()
+      if (isValidPriority(pr)) {
+        priority = pr
+      }
+    }
+
+    if (title == "") {
+              let c: string[] = []
+      const _ck_30 = createCsrfCookie(csrfToken, isProd)
+      c.push(_ck_30)
+      const _ck_31 = createFlashCookie("error", "Issue title is required.", appSecret, isProd)
+      c.push(_ck_31)
+      return inertiaRedirect("/board", c)
+    }
+
+    const newId = dbCreateIssue(user.id, title, description, issueStatus, priority, attachName, attachPath, now())
+    if (newId <= 0) {
+              let c: string[] = []
+      const _ck_32 = createCsrfCookie(csrfToken, isProd)
+      c.push(_ck_32)
+      const _ck_33 = createFlashCookie("error", "Failed to create issue.", appSecret, isProd)
+      c.push(_ck_33)
+      return inertiaRedirect("/board", c)
+    }
+            let c: string[] = []
+    const _ck_34 = createCsrfCookie(csrfToken, isProd)
+    c.push(_ck_34)
+    const _ck_35 = createFlashCookie("success", "Issue created.", appSecret, isProd)
+    c.push(_ck_35)
+    return inertiaRedirect("/board", c)
+  }
+
+  // 13. PATCH /issues/:id
+  if ((req.method == "PATCH" || req.method == "PUT") && req.path.startsWith("/issues/")) {
+    const issueId = extractIssueId(req.path)
+    if (issueId <= 0) {
+      return json(400, `{"error":"Invalid issue id"}`)
+    }
+    const [payload, jerr] = decode<UpdateIssuePayload>(req.body)
+    if (jerr != null) {
+      return json(400, `{"error":"Invalid JSON payload"}`)
+    }
+    let hasTitle = 0
+    if (payload.title != null) {
+      hasTitle = 1
+    }
+    const title = payload.title ?? ""
+    let hasDesc = 0
+    if (payload.description != null) {
+      hasDesc = 1
+    }
+    const desc = payload.description ?? ""
+    let hasPriority = 0
+    let prVal = ""
+    const rawPr = payload.priority
+    if (rawPr != null) {
+      const pTrim = rawPr.trim()
+      const pLower = pTrim.toLower()
+      if (isValidPriority(pLower)) {
+        hasPriority = 1
+        prVal = pLower
+      }
+    }
+    let hasStatus = 0
+    let stVal = ""
+    const rawSt = payload.status
+    if (rawSt != null) {
+      const sTrim = rawSt.trim()
+      const sLower = sTrim.toLower()
+      if (isValidStatus(sLower)) {
+        hasStatus = 1
+        stVal = sLower
+      }
+    }
+    let hasPos = 0
+    if (payload.position != null) {
+      hasPos = 1
+    }
+    const posVal = payload.position ?? 0
+
+    const updated = dbUpdateAndReorderIssue(
+      issueId,
+      user.id,
+      hasTitle,
+      title,
+      hasDesc,
+      desc,
+      hasPriority,
+      prVal,
+      hasStatus,
+      stVal,
+      hasPos,
+      posVal,
+      now()
+    )
+    if (updated == 0) {
+      return json(404, `{"error":"Issue not found"}`)
+    }
+    if (updated < 0) {
+              let c: string[] = []
+      const _ck_36 = createCsrfCookie(csrfToken, isProd)
+      c.push(_ck_36)
+      const _ck_37 = createFlashCookie("error", "Failed to update issue.", appSecret, isProd)
+      c.push(_ck_37)
+      return inertiaRedirect("/board", c)
+    }
+            let c: string[] = []
+    const _ck_38 = createCsrfCookie(csrfToken, isProd)
+    c.push(_ck_38)
+    const _ck_39 = createFlashCookie("success", "Issue updated.", appSecret, isProd)
+    c.push(_ck_39)
+    return inertiaRedirect("/board", c)
+  }
+
+  // 14. DELETE /issues/:id
+  if (req.method == "DELETE" && req.path.startsWith("/issues/")) {
+    const issueId = extractIssueId(req.path)
+    if (issueId <= 0) {
+      return json(400, `{"error":"Invalid issue id"}`)
+    }
+    const existingAttach = dbGetIssueAttachment(issueId, user.id)
+    const deleted = dbDeleteIssue(issueId, user.id)
+    if (deleted <= 0) {
+      return json(404, `{"error":"Issue not found"}`)
+    }
+    if (existingAttach != "") {
+      const [_ok, _rerr] = remove(`${uploadDir}/${existingAttach}`)
+    }
+            let c: string[] = []
+    const _ck_40 = createCsrfCookie(csrfToken, isProd)
+    c.push(_ck_40)
+    const _ck_41 = createFlashCookie("success", "Issue deleted.", appSecret, isProd)
+    c.push(_ck_41)
+    return inertiaRedirect("/board", c)
+  }
+
+  return status(404)
+}
+
+function main(): void {
+  const _flags = parseFlags()
+  const forceSeed = has("seed")
+
+  const host = env("HOST") ?? "127.0.0.1"
+  const port = toInt(env("PORT") ?? "8080") ?? 8080
+  const appEnv = env("APP_ENV") ?? "development"
+  const isProd = appEnv == "production"
+  const dbPath = env("DB_PATH") ?? "./data/kanban.db"
+  const uploadDir = env("UPLOAD_DIR") ?? "./data/uploads"
+
+  let appSecret = env("APP_SECRET") ?? ""
+  if (appSecret == "") {
+    if (isProd) {
+      eprintln("APP_SECRET is required when APP_ENV=production")
+      exit(1)
+    }
+    const [randSecret, rerr] = randomHex(32)
+    if (rerr == null) {
+      appSecret = randSecret
+    } else {
+      appSecret = "dev-insecure-namiflow-secret-change-in-prod"
+    }
+  }
+
+  if (fsMkdirP(uploadDir) != 0) {
+    eprintln(`Failed to create upload directory: ${uploadDir}`)
+    exit(1)
+  }
+
+  if (dbOpen(dbPath) != 0) {
+    eprintln(`Failed to open SQLite database: ${dbPath}`)
+    exit(1)
+  }
+
+  if (!isProd || forceSeed) {
+    const demoHash = hashPassword("demo1234", appSecret)
+    dbSeedDemoIfNeeded(demoHash, forceSeed)
+  }
+
+  const assets = loadManifestAssets("./public/.vite/manifest.json")
+  println(`NamiFlow listening on http://${host}:${port} (env=${appEnv}, db=${dbPath}, version=${assets.version})`)
+
+  const opts: ServeOptions = {
+    host: host,
+    port: port,
+    reusePort: true,
+    backlog: 128,
+    maxBodyBytes: 4 * 1024 * 1024,
+    captureBodyBytes: true
+  }
+
+  const [ok, err] = serveWithOptions(opts, (req: HttpRequest): HttpResponse =>
+    handleRequest(req, appSecret, uploadDir, isProd, assets)
+  )
+
+  dbClose()
+
+  if (err != null) {
+    eprintln(`server error: ${err.message}`)
+    exit(1)
+  }
+  if (!ok) {
+    exit(1)
+  }
+}
+
+test "status and priority validators work" {
+  assert(isValidStatus("todo"))
+  assert(isValidStatus("doing"))
+  assert(isValidStatus("done"))
+  assert(!isValidStatus("archived"))
+  assert(isValidPriority("low"))
+  assert(isValidPriority("medium"))
+  assert(isValidPriority("high"))
+  assert(!isValidPriority("urgent"))
+}
+
+test "extractIssueId parses valid ids" {
+  assertEq(extractIssueId("/issues/42"), 42)
+  assertEq(extractIssueId("/issues/abc"), -1)
+  assertEq(extractIssueId("/issues/1/extra"), -1)
+}

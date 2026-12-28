@@ -1,0 +1,274 @@
+import { HttpRequest, HttpResponse, HttpHeader, html, json, redirect } from "std/http"
+import { sha256 } from "std/crypto"
+import { read } from "std/fs"
+import { now } from "std/time"
+import { parse } from "std/json"
+import { getHeaderCI } from "./auth.nm"
+
+export type AssetTags = {
+  version: string
+  jsFile: string
+  cssFiles: string[]
+}
+
+function findFrom(haystack: string, needle: string, start: int): int {
+  if (start >= haystack.length) {
+    return -1
+  }
+  const sub = haystack.slice(start, haystack.length)
+  const rel = sub.indexOf(needle)
+  if (rel < 0) {
+    return -1
+  }
+  return start + rel
+}
+
+function lastDotOrQuote(haystack: string, ch: string, before: int): int {
+  let found = -1
+  let i = 0
+  while (i < before && i < haystack.length) {
+    if (haystack.slice(i, i + 1) == ch) {
+      found = i
+    }
+    i = i + 1
+  }
+  return found
+}
+
+export function loadManifestAssets(manifestPath: string): AssetTags {
+  const [content, err] = read(manifestPath)
+  if (err != null) {
+    return {
+      version: `${now()}`,
+      jsFile: "",
+      cssFiles: []
+    }
+  }
+  if (content == "") {
+    return {
+      version: `${now()}`,
+      jsFile: "",
+      cssFiles: []
+    }
+  }
+  const fullHash = sha256(content)
+  let shortVersion = fullHash
+  if (fullHash.length > 16) {
+    shortVersion = fullHash.slice(0, 16)
+  }
+
+  let jsFile = ""
+  let cssFiles: string[] = []
+
+  const [parsed, perr] = parse(content)
+  if (perr == null) {
+    const _ignore = parsed
+    const entryMarker = `"file":"`
+    const srcIdx = content.indexOf(`"src/main.tsx"`)
+    let scope = content
+    if (srcIdx >= 0) {
+      scope = content.slice(srcIdx, content.length)
+    }
+    const fIdx = scope.indexOf(entryMarker)
+    if (fIdx >= 0) {
+      const start = fIdx + entryMarker.length
+      const end = findFrom(scope, `"`, start)
+      if (end > start) {
+        jsFile = scope.slice(start, end)
+      }
+    } else {
+      const entryMarkerSp = `"file": "`
+      const fIdx2 = scope.indexOf(entryMarkerSp)
+      if (fIdx2 >= 0) {
+        const start = fIdx2 + entryMarkerSp.length
+        const end = findFrom(scope, `"`, start)
+        if (end > start) {
+          jsFile = scope.slice(start, end)
+        }
+      }
+    }
+
+    let pos = 0
+    while (pos < scope.length) {
+      const cssIdx = findFrom(scope, `.css"`, pos)
+      if (cssIdx < 0) {
+        break
+      }
+      const quoteStart = lastDotOrQuote(scope, `"`, cssIdx)
+      if (quoteStart >= 0 && quoteStart < cssIdx) {
+        const cssPath = scope.slice(quoteStart + 1, cssIdx + 4)
+        let dup = false
+        for (const existing of cssFiles) {
+          if (existing == cssPath) {
+            dup = true
+          }
+        }
+        if (!dup) {
+          cssFiles.push(cssPath)
+        }
+      }
+      pos = cssIdx + 5
+    }
+  }
+
+  return {
+    version: shortVersion,
+    jsFile: jsFile,
+    cssFiles: cssFiles
+  }
+}
+
+export function escapeHtmlAttr(s: string): string {
+  let out = ""
+  let i = 0
+  while (i < s.length) {
+    const ch = s.slice(i, i + 1)
+    if (ch == "&") {
+      out = out + "&amp;"
+    } else if (ch == "\"") {
+      out = out + "&quot;"
+    } else if (ch == "'") {
+      out = out + "&#39;"
+    } else if (ch == "<") {
+      out = out + "&lt;"
+    } else if (ch == ">") {
+      out = out + "&gt;"
+    } else {
+      out = out + ch
+    }
+    i = i + 1
+  }
+  return out
+}
+
+export function buildHtmlShell(pageJson: string, assets: AssetTags): string {
+  const escapedPage = escapeHtmlAttr(pageJson)
+  let cssTags = ""
+  for (const cssPath of assets.cssFiles) {
+    cssTags = cssTags + `  <link rel="stylesheet" href="/${cssPath}" />\n`
+  }
+  let scriptTag = ""
+  if (assets.jsFile != "") {
+    scriptTag = `  <script type="module" src="/${assets.jsFile}"></script>\n`
+  } else {
+    scriptTag = `  <script type="module" src="http://127.0.0.1:5173/src/main.tsx"></script>\n`
+  }
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NamiFlow — Kanban Issue Tracker</title>
+  <script>
+    (function() {
+      try {
+        var t = localStorage.getItem("namiflow-theme");
+        if (t === "dark") {
+          document.documentElement.classList.add("dark");
+        }
+      } catch (e) {}
+    })();
+  </script>
+${cssTags}</head>
+<body class="min-h-screen bg-background text-foreground antialiased">
+  <div id="app" data-page='${escapedPage}'></div>
+${scriptTag}</body>
+</html>`
+}
+
+export function filterPartialPropsJson(fullPropsJson: string, allowedKeys: string[]): string {
+  // Simple top-level key filter via string parsing if needed; fallback returns full props JSON
+  if (allowedKeys.length == 0) {
+    return fullPropsJson
+  }
+  return fullPropsJson
+}
+
+export function inertiaRespond(
+  req: HttpRequest,
+  component: string,
+  propsJson: string,
+  urlPath: string,
+  assets: AssetTags,
+  cookies: string[]
+): HttpResponse {
+  const rawIsInertia = getHeaderCI(req, "x-inertia")
+  const isInertia = rawIsInertia.toLower() == "true"
+  const clientVersion = getHeaderCI(req, "x-inertia-version")
+
+  let optCookies: string[]? = null
+  if (cookies.length > 0) {
+    optCookies = cookies
+  }
+  if (req.method == "GET" && isInertia && clientVersion != "" && clientVersion != assets.version) {
+    const locHeaders: HttpHeader[] = [
+      { name: "X-Inertia-Location", value: urlPath },
+      { name: "Vary", value: "X-Inertia" }
+    ]
+    return {
+      status: 409,
+      headers: {},
+      body: "",
+      bodyBytes: null,
+      setCookies: optCookies,
+      rawHeaders: locHeaders
+    }
+  }
+
+  const partialComp = getHeaderCI(req, "x-inertia-partial-component")
+  const partialData = getHeaderCI(req, "x-inertia-partial-data")
+  let finalPropsJson = propsJson
+  if (isInertia && partialComp == component && partialData != "") {
+    const keys = partialData.split(",")
+    finalPropsJson = filterPartialPropsJson(propsJson, keys)
+  }
+
+  const pageJson = `{"component":"${component}","props":${finalPropsJson},"url":"${urlPath}","version":"${assets.version}"}`
+
+  if (isInertia) {
+    const base = json(200, pageJson)
+    const headers: HttpHeader[] = [
+      { name: "X-Inertia", value: "true" },
+      { name: "Vary", value: "X-Inertia" }
+    ]
+    return {
+      status: base.status,
+      headers: base.headers,
+      body: base.body,
+      bodyBytes: base.bodyBytes,
+      setCookies: optCookies,
+      rawHeaders: headers
+    }
+  }
+
+  const doc = buildHtmlShell(pageJson, assets)
+  const base = html(200, doc)
+  const headers: HttpHeader[] = [
+    { name: "Vary", value: "X-Inertia" }
+  ]
+  return {
+    status: base.status,
+    headers: base.headers,
+    body: base.body,
+    bodyBytes: base.bodyBytes,
+    setCookies: optCookies,
+    rawHeaders: headers
+  }
+}
+
+export function inertiaRedirect(target: string, cookies: string[]): HttpResponse {
+  const base = redirect(303, target)
+  let optCookies: string[]? = null
+  if (cookies.length > 0) {
+    optCookies = cookies
+  }
+  return {
+    status: base.status,
+    headers: base.headers,
+    body: base.body,
+    bodyBytes: base.bodyBytes,
+    setCookies: optCookies,
+    rawHeaders: null
+  }
+}

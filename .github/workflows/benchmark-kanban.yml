@@ -1,0 +1,100 @@
+name: Benchmark NamiFlow Kanban
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_report:
+        description: "Commit and push updated docs/BENCHMARK.md"
+        required: false
+        type: boolean
+        default: false
+      run_asan:
+        description: "Run NAMI_ARC_DEBUG + ASan/UBSan smoke verification"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies (SQLite3 dev)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev build-essential curl
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install oha load generator
+        run: |
+          OHA_URL="https://github.com/hatoo/oha/releases/latest/download/oha-linux-amd64"
+          curl -fsSL "$OHA_URL" -o /tmp/oha
+          sudo install -m 755 /tmp/oha /usr/local/bin/oha
+          rm -f /tmp/oha
+          oha --version
+
+      - name: Install nami compiler
+        run: |
+          if command -v nami >/dev/null 2>&1; then
+            nami --version
+            exit 0
+          fi
+          NAMI_VERSION="${NAMI_VERSION:-latest}"
+          if [ "$NAMI_VERSION" = "latest" ]; then
+            URL="https://github.com/nukumalik/nami-lang/releases/latest/download/nami-linux-x86_64.tar.gz"
+          else
+            URL="https://github.com/nukumalik/nami-lang/releases/download/${NAMI_VERSION}/nami-linux-x86_64.tar.gz"
+          fi
+          if curl -fsSL "$URL" -o /tmp/nami.tar.gz; then
+            tar -xzf /tmp/nami.tar.gz -C /tmp
+            sudo install -m 755 /tmp/nami /usr/local/bin/nami
+            rm -rf /tmp/nami /tmp/nami.tar.gz
+          else
+            echo "Release binary unavailable; building nami from source..."
+            git clone --depth 1 https://github.com/nukumalik/nami-lang.git /tmp/nami-lang
+            (cd /tmp/nami-lang && cargo build --release -p nami_cli)
+            sudo install -m 755 /tmp/nami-lang/target/release/nami /usr/local/bin/nami
+            rm -rf /tmp/nami-lang
+          fi
+          nami --version
+
+      - name: Run NamiFlow benchmark
+        run: |
+          ARGS=""
+          if [ "${{ inputs.run_asan }}" = "true" ]; then
+            ARGS="--with-asan"
+          fi
+          python3 scripts/bench.py $ARGS
+
+      - name: Upload BENCHMARK.md artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kanban-benchmark-report
+          path: docs/BENCHMARK.md
+          if-no-files-found: error
+
+      - name: Commit updated report (optional)
+        if: ${{ inputs.commit_report }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/BENCHMARK.md
+          if git diff --cached --quiet; then
+            echo "No changes to docs/BENCHMARK.md"
+          else
+            git commit -m "docs(kanban): update benchmark report [skip ci]"
+            git push
+          fi

@@ -1,0 +1,225 @@
+import { HttpResponse, HttpHeader, FormPart, bytes, text, status, safePath } from "std/http"
+import { randomHex } from "std/crypto"
+import { fromCodePoint } from "std/strings"
+import { fsReadFileText, fsLoadBin, fsGetBinByte, fsWriteBegin, fsWritePush, fsWriteCommit, dbAttachmentOwnedBy } from "./db.nm"
+
+export function readBinaryFile(path: string): u8[]? {
+  const n = fsLoadBin(path)
+  if (n < 0) {
+    return null
+  }
+  let out: u8[] = []
+  let i = 0
+  while (i < n) {
+    out.push(toU8(fsGetBinByte(i)))
+    i = i + 1
+  }
+  return out
+}
+
+export function writeBinaryFile(path: string, data: u8[]): int {
+  fsWriteBegin()
+  for (const b of data) {
+    if (fsWritePush(toInt(b)) != 0) {
+      return -1
+    }
+  }
+  return fsWriteCommit(path)
+}
+
+export function getFileExt(name: string): string {
+  const trimmed = name.trim()
+  const lower = trimmed.toLower()
+  let lastDot = -1
+  let i = 0
+  while (i < lower.length) {
+    if (lower.slice(i, i + 1) == ".") {
+      lastDot = i
+    }
+    i = i + 1
+  }
+  if (lastDot < 0) {
+    return ""
+  }
+  return lower.slice(lastDot, lower.length)
+}
+
+export function isTextExt(ext: string): bool {
+  return ext == ".js" || ext == ".mjs" || ext == ".css" || ext == ".json" || ext == ".svg" || ext == ".txt"
+}
+
+export function mimeForExt(ext: string): string {
+  if (ext == ".js" || ext == ".mjs") { return "application/javascript; charset=utf-8" }
+  if (ext == ".css") { return "text/css; charset=utf-8" }
+  if (ext == ".json") { return "application/json; charset=utf-8" }
+  if (ext == ".svg") { return "image/svg+xml" }
+  if (ext == ".png") { return "image/png" }
+  if (ext == ".jpg" || ext == ".jpeg") { return "image/jpeg" }
+  if (ext == ".webp") { return "image/webp" }
+  if (ext == ".ico") { return "image/x-icon" }
+  if (ext == ".woff2") { return "font/woff2" }
+  if (ext == ".woff") { return "font/woff" }
+  if (ext == ".pdf") { return "application/pdf" }
+  if (ext == ".txt") { return "text/plain; charset=utf-8" }
+  return "application/octet-stream"
+}
+
+export function isAllowedUploadExt(ext: string): bool {
+  return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".pdf" || ext == ".txt"
+}
+
+export function isAllowedUploadMime(mime: string): bool {
+  if (mime == "") {
+    return true
+  }
+  const lower = mime.toLower()
+  return (
+    lower == "image/png" ||
+    lower == "image/jpeg" ||
+    lower == "image/jpg" ||
+    lower == "image/webp" ||
+    lower == "application/pdf" ||
+    lower.startsWith("text/plain") ||
+    lower == "application/octet-stream"
+  )
+}
+
+export function serveStaticAsset(reqPath: string): HttpResponse {
+  let rawRel = ""
+  if (reqPath.startsWith("/assets/")) {
+    rawRel = reqPath.slice(8, reqPath.length)
+  }
+  if (rawRel == "") {
+    return status(404)
+  }
+  const [safeRel, err] = safePath(rawRel)
+  if (err != null) {
+    return status(400)
+  }
+  if (safeRel == "") {
+    return status(400)
+  }
+  const fullPath = `./public/assets/${safeRel}`
+  const ext = getFileExt(safeRel)
+  const mime = mimeForExt(ext)
+  const extra: HttpHeader[] = [
+    { name: "Content-Type", value: mime },
+    { name: "Cache-Control", value: "public, max-age=31536000, immutable" },
+    { name: "X-Content-Type-Options", value: "nosniff" }
+  ]
+
+  if (isTextExt(ext)) {
+    const content = fsReadFileText(fullPath)
+    if (content == "") {
+      return status(404)
+    }
+    const resp = text(200, content)
+    return {
+      status: resp.status,
+      headers: resp.headers,
+      body: resp.body,
+      bodyBytes: resp.bodyBytes,
+      setCookies: resp.setCookies,
+      rawHeaders: extra
+    }
+  }
+
+  const binData = readBinaryFile(fullPath)
+  if (binData == null) {
+    return status(404)
+  }
+  const resp = bytes(200, mime, binData)
+  return {
+    status: resp.status,
+    headers: resp.headers,
+    body: resp.body,
+    bodyBytes: resp.bodyBytes,
+    setCookies: resp.setCookies,
+    rawHeaders: extra
+  }
+}
+
+export function serveUserUpload(uploadDir: string, reqPath: string, userId: int): HttpResponse {
+  let rawFile = ""
+  if (reqPath.startsWith("/uploads/")) {
+    rawFile = reqPath.slice(9, reqPath.length)
+  }
+  if (rawFile == "") {
+    return status(404)
+  }
+  const [safeFile, err] = safePath(rawFile)
+  if (err != null) {
+    return status(400)
+  }
+  if (safeFile == "" || safeFile.includes("/")) {
+    return status(400)
+  }
+  if (dbAttachmentOwnedBy(safeFile, userId) != 1) {
+    return status(404)
+  }
+  const fullPath = `${uploadDir}/${safeFile}`
+  const ext = getFileExt(safeFile)
+  const mime = mimeForExt(ext)
+  const extra: HttpHeader[] = [
+    { name: "Content-Type", value: mime },
+    { name: "X-Content-Type-Options", value: "nosniff" },
+    { name: "Cache-Control", value: "private, max-age=3600" }
+  ]
+
+  const binData = readBinaryFile(fullPath)
+  if (binData == null) {
+    return status(404)
+  }
+  const resp = bytes(200, mime, binData)
+  return {
+    status: resp.status,
+    headers: resp.headers,
+    body: resp.body,
+    bodyBytes: resp.bodyBytes,
+    setCookies: resp.setCookies,
+    rawHeaders: extra
+  }
+}
+
+export function saveUploadedAttachment(uploadDir: string, part: FormPart): [string, string, string] {
+  const rawFilename = part.filename ?? ""
+  if (rawFilename == "" || part.data.length == 0) {
+    return ["", "", ""]
+  }
+  const maxBytes = 2 * 1024 * 1024
+  if (part.data.length > maxBytes) {
+    return ["", "", "Attachment exceeds the 2 MiB size limit."]
+  }
+  const ext = getFileExt(rawFilename)
+  if (!isAllowedUploadExt(ext)) {
+    return ["", "", "Only .png, .jpg, .jpeg, .webp, .pdf, and .txt files are allowed."]
+  }
+  const ctype = part.contentType ?? ""
+  if (!isAllowedUploadMime(ctype)) {
+    return ["", "", "Unsupported attachment MIME type."]
+  }
+  const [randName, rerr] = randomHex(16)
+  if (rerr != null) {
+    return ["", "", "Failed to generate safe attachment filename."]
+  }
+  const storedName = `${randName}${ext}`
+  const fullPath = `${uploadDir}/${storedName}`
+  const ok = writeBinaryFile(fullPath, part.data)
+  if (ok != 0) {
+    return ["", "", "Failed to save attachment to disk."]
+  }
+  return [rawFilename, storedName, ""]
+}
+
+export function bytesToStringLossy(data: u8[]): string {
+  let out: string[] = []
+  for (const b of data) {
+    const code = toInt(b)
+    if (code >= 32 && code <= 126) {
+      out.push(fromCodePoint(code))
+    } else if (code == 10 || code == 13 || code == 9) {
+      out.push(fromCodePoint(code))
+    }
+  }
+  return out.join("")
+}

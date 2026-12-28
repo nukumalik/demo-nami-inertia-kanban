@@ -1,0 +1,210 @@
+import { HttpRequest, parseCookies, formatCookie, CookieOptions, signCookie, verifyCookie } from "std/http"
+import { hmacSha256, randomHex, timingSafeEqual } from "std/crypto"
+import { now } from "std/time"
+import { PublicUser, Flash } from "./types.nm"
+import { dbFindUserById } from "./db.nm"
+
+export function getHeaderCI(req: HttpRequest, name: string): string {
+  const target = name.toLower()
+  const ks = req.headers.keys()
+  for (const k of ks) {
+    const kl = k.toLower()
+    if (kl == target) {
+      const vOpt = req.headers.get(k)
+      if (vOpt != null) {
+        return vOpt
+      }
+      return ""
+    }
+  }
+  return ""
+}
+
+export function getCookieValue(req: HttpRequest, name: string): string {
+  const header = getHeaderCI(req, "cookie")
+  if (header == "") {
+    return ""
+  }
+  const cookies = parseCookies(header)
+  return cookies.get(name) ?? ""
+}
+
+export function derivePasswordDigest(password: string, saltHex: string, appSecret: string): string {
+  let state = `${saltHex}:${password}`
+  let i = 0
+  while (i < 64) {
+    state = hmacSha256(appSecret, state)
+    i = i + 1
+  }
+  return state
+}
+
+export function hashPassword(password: string, appSecret: string): string {
+  const [salt, err] = randomHex(16)
+  let saltHex = "fallback00112233445566778899aabb"
+  if (err == null) {
+    saltHex = salt
+  }
+  const digest = derivePasswordDigest(password, saltHex, appSecret)
+  return `${saltHex}$${digest}`
+}
+
+export function verifyPassword(password: string, storedHash: string, appSecret: string): bool {
+  const parts = storedHash.split("$")
+  if (parts.length != 2) {
+    return false
+  }
+  const saltHex = parts[0]
+  const expected = parts[1]
+  const actual = derivePasswordDigest(password, saltHex, appSecret)
+  return timingSafeEqual(actual, expected)
+}
+
+export function createSessionCookie(userId: int, appSecret: string, isProd: bool): string {
+  const expiresMs = now() + 604800000
+  const [nonce, err] = randomHex(8)
+  let nonceHex = "0000000000000000"
+  if (err == null) {
+    nonceHex = nonce
+  }
+  const payload = `${userId}:${expiresMs}:${nonceHex}`
+  const signedVal = signCookie(payload, appSecret)
+  const opts: CookieOptions = {
+    path: "/",
+    maxAge: 604800,
+    httpOnly: true,
+    secure: isProd,
+    sameSite: "Lax"
+  }
+  return formatCookie("nami_session", signedVal, opts)
+}
+
+export function clearSessionCookie(isProd: bool): string {
+  const opts: CookieOptions = {
+    path: "/",
+    maxAge: 0,
+    httpOnly: true,
+    secure: isProd,
+    sameSite: "Lax"
+  }
+  return formatCookie("nami_session", "", opts)
+}
+
+export function getAuthenticatedUser(req: HttpRequest, appSecret: string): PublicUser? {
+  const token = getCookieValue(req, "nami_session")
+  if (token == "") {
+    return null
+  }
+  const [payload, err] = verifyCookie(token, appSecret)
+  if (err != null) {
+    return null
+  }
+  const parts = payload.split(":")
+  if (parts.length != 3) {
+    return null
+  }
+  const userIdOpt = toInt(parts[0])
+  const expiresOpt = toInt(parts[1])
+  if (userIdOpt == null) {
+    return null
+  }
+  if (expiresOpt == null) {
+    return null
+  }
+  const userId = userIdOpt
+  const expiresMs = expiresOpt
+  if (userId <= 0 || now() > expiresMs) {
+    return null
+  }
+  return dbFindUserById(userId)
+}
+
+export function createCsrfToken(): string {
+  const [tok, err] = randomHex(32)
+  if (err == null) {
+    return tok
+  }
+  return hmacSha256("namiflow-fallback", `${now()}`)
+}
+
+export function createCsrfCookie(token: string, isProd: bool): string {
+  const opts: CookieOptions = {
+    path: "/",
+    maxAge: 604800,
+    httpOnly: false,
+    secure: isProd,
+    sameSite: "Lax"
+  }
+  return formatCookie("XSRF-TOKEN", token, opts)
+}
+
+export function clearCsrfCookie(isProd: bool): string {
+  const opts: CookieOptions = {
+    path: "/",
+    maxAge: 0,
+    httpOnly: false,
+    secure: isProd,
+    sameSite: "Lax"
+  }
+  return formatCookie("XSRF-TOKEN", "", opts)
+}
+
+export function getOrCreateCsrfToken(req: HttpRequest): string {
+  const existing = getCookieValue(req, "XSRF-TOKEN")
+  if (existing != "" && existing.length >= 32) {
+    return existing
+  }
+  return createCsrfToken()
+}
+
+export function verifyCsrf(req: HttpRequest): bool {
+  const cookieTok = getCookieValue(req, "XSRF-TOKEN")
+  const headerTok = getHeaderCI(req, "x-xsrf-token")
+  if (cookieTok == "" || headerTok == "") {
+    return false
+  }
+  return timingSafeEqual(cookieTok, headerTok)
+}
+
+export function createFlashCookie(kind: string, message: string, appSecret: string, isProd: bool): string {
+  const safeMsg = message.replace("|", " ")
+  const payload = `${kind}|${safeMsg}`
+  const signedVal = signCookie(payload, appSecret)
+  const opts: CookieOptions = {
+    path: "/",
+    maxAge: 60,
+    httpOnly: true,
+    secure: isProd,
+    sameSite: "Lax"
+  }
+  return formatCookie("nami_flash", signedVal, opts)
+}
+
+export function clearFlashCookie(isProd: bool): string {
+  const opts: CookieOptions = {
+    path: "/",
+    maxAge: 0,
+    httpOnly: true,
+    secure: isProd,
+    sameSite: "Lax"
+  }
+  return formatCookie("nami_flash", "", opts)
+}
+
+export function readFlashCookie(req: HttpRequest, appSecret: string): Flash? {
+  const raw = getCookieValue(req, "nami_flash")
+  if (raw == "") {
+    return null
+  }
+  const [payload, err] = verifyCookie(raw, appSecret)
+  if (err != null) {
+    return null
+  }
+  const idx = payload.indexOf("|")
+  if (idx <= 0) {
+    return null
+  }
+  const kind = payload.slice(0, idx)
+  const message = payload.slice(idx + 1, payload.length)
+  return { kind: kind, message: message }
+}

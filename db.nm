@@ -1,0 +1,163 @@
+import { decode } from "std/json"
+import { now } from "std/time"
+import { StoredUser, PublicUser, Issue, Counts } from "./types.nm"
+
+extern "C" {
+  header: "./db.h"
+  link: "sqlite3"
+
+  function nami_kb_mkdir_p(path: string): int
+  function nami_db_open(path: string): int
+  function nami_db_close(): void
+  function nami_db_user_count(): int
+  function nami_db_create_user(email: string, name: string, password_hash: string, now_ms: int): int
+  function nami_db_find_user_by_email_json(email: string): string
+  function nami_db_find_user_by_id_json(user_id: int): string
+  function nami_db_create_issue(user_id: int, title: string, description: string, status: string, priority: string, attachment_name: string, attachment_path: string, now_ms: int): int
+  function nami_db_list_issues_json(user_id: int, status_filter: string, q_filter: string): string
+  function nami_db_counts_json(user_id: int): string
+  function nami_db_update_and_reorder_issue(issue_id: int, user_id: int, has_title: int, title: string, has_description: int, description: string, has_priority: int, priority: string, has_status: int, new_status: string, has_position: int, new_position: int, now_ms: int): int
+  function nami_db_get_issue_attachment(issue_id: int, user_id: int): string
+  function nami_db_attachment_owned_by(attachment_path: string, user_id: int): int
+  function nami_db_delete_issue(issue_id: int, user_id: int): int
+  function nami_fs_read_file_text(path: string): string
+  function nami_fs_load_bin(path: string): int
+  function nami_fs_get_bin_byte(idx: int): int
+  function nami_fs_write_begin(): void
+  function nami_fs_write_push(b: int): int
+  function nami_fs_write_commit(path: string): int
+}
+
+export function fsMkdirP(path: string): int {
+  return nami_kb_mkdir_p(path)
+}
+
+export function fsReadFileText(path: string): string {
+  return nami_fs_read_file_text(path)
+}
+
+export function fsLoadBin(path: string): int {
+  return nami_fs_load_bin(path)
+}
+
+export function fsGetBinByte(idx: int): int {
+  return nami_fs_get_bin_byte(idx)
+}
+
+export function fsWriteBegin(): void {
+  nami_fs_write_begin()
+}
+
+export function fsWritePush(b: int): int {
+  return nami_fs_write_push(b)
+}
+
+export function fsWriteCommit(path: string): int {
+  return nami_fs_write_commit(path)
+}
+
+export function dbOpen(path: string): int {
+  return nami_db_open(path)
+}
+
+export function dbClose(): void {
+  nami_db_close()
+}
+
+export function dbCreateUser(email: string, name: string, passwordHash: string, nowMs: int): int {
+  return nami_db_create_user(email, name, passwordHash, nowMs)
+}
+
+export function dbCreateIssue(userId: int, title: string, description: string, status: string, priority: string, attachmentName: string, attachmentPath: string, nowMs: int): int {
+  return nami_db_create_issue(userId, title, description, status, priority, attachmentName, attachmentPath, nowMs)
+}
+
+export function dbUpdateAndReorderIssue(issueId: int, userId: int, hasTitle: int, title: string, hasDescription: int, description: string, hasPriority: int, priority: string, hasStatus: int, newStatus: string, hasPosition: int, newPosition: int, nowMs: int): int {
+  return nami_db_update_and_reorder_issue(issueId, userId, hasTitle, title, hasDescription, description, hasPriority, priority, hasStatus, newStatus, hasPosition, newPosition, nowMs)
+}
+
+export function dbGetIssueAttachment(issueId: int, userId: int): string {
+  return nami_db_get_issue_attachment(issueId, userId)
+}
+
+export function dbAttachmentOwnedBy(attachmentPath: string, userId: int): int {
+  return nami_db_attachment_owned_by(attachmentPath, userId)
+}
+
+export function dbDeleteIssue(issueId: int, userId: int): int {
+  return nami_db_delete_issue(issueId, userId)
+}
+
+export function dbFindUserByEmail(email: string): StoredUser? {
+  const trimmed = email.trim()
+  const lower = trimmed.toLower()
+  const raw = nami_db_find_user_by_email_json(lower)
+  if (raw == "") {
+    return null
+  }
+  const [user, err] = decode<StoredUser>(raw)
+  if (err != null) {
+    return null
+  }
+  return user
+}
+
+export function dbFindUserById(userId: int): PublicUser? {
+  const raw = nami_db_find_user_by_id_json(userId)
+  if (raw == "") {
+    return null
+  }
+  const [user, err] = decode<PublicUser>(raw)
+  if (err != null) {
+    return null
+  }
+  return user
+}
+
+export function dbListIssuesJson(userId: int, statusFilter: string, qFilter: string): string {
+  return nami_db_list_issues_json(userId, statusFilter, qFilter)
+}
+
+export function dbCountsJson(userId: int): string {
+  return nami_db_counts_json(userId)
+}
+
+export function dbListIssues(userId: int, statusFilter: string, qFilter: string): Issue[] {
+  const raw = nami_db_list_issues_json(userId, statusFilter, qFilter)
+  const [issues, err] = decode<Issue[]>(raw)
+  if (err != null) {
+    return []
+  }
+  return issues
+}
+
+export function dbCounts(userId: int): Counts {
+  const raw = nami_db_counts_json(userId)
+  const [counts, err] = decode<Counts>(raw)
+  if (err != null) {
+    return { todo: 0, doing: 0, done: 0, total: 0 }
+  }
+  return counts
+}
+
+export function dbSeedDemoIfNeeded(demoPasswordHash: string, forceSeed: bool): void {
+  const existing = nami_db_user_count()
+  if (existing > 0 && !forceSeed) {
+    return
+  }
+  const existingDemo = dbFindUserByEmail("demo@namiflow.dev")
+  if (existingDemo != null) {
+    return
+  }
+  const ts = now()
+  const uid = nami_db_create_user("demo@namiflow.dev", "Demo Builder", demoPasswordHash, ts)
+  if (uid <= 0) {
+    return
+  }
+  nami_db_create_issue(uid, "Wire Inertia v2 XHR adapter", "Ensure X-Inertia header, 409 version mismatch, and 303 mutation redirects work cleanly.", "done", "high", "", "", ts - 86400000 * 3)
+  nami_db_create_issue(uid, "Verify CSRF double-submit cookie", "Check XSRF-TOKEN cookie against X-XSRF-TOKEN header using timingSafeEqual.", "done", "medium", "", "", ts - 86400000 * 2)
+  nami_db_create_issue(uid, "Polish drag-and-drop animations", "Tune @dnd-kit DragOverlay shadow, dropzone ring, and keyboard sensor support.", "doing", "high", "", "", ts - 86400000)
+  nami_db_create_issue(uid, "Add image attachment preview", "Upload PNG/JPG up to 2 MiB via parseMultipart and serve byte-for-byte with http.bytes.", "doing", "medium", "", "", ts - 43200000)
+  nami_db_create_issue(uid, "Write ASan/UBSan smoke check", "Confirm binary exits cleanly on SIGINT with ARC_LIVE=0.", "todo", "high", "", "", ts - 18000000)
+  nami_db_create_issue(uid, "Audit dark mode contrast", "Verify stone palette muted text and badges meet WCAG AA in both light and dark modes.", "todo", "low", "", "", ts - 3600000)
+}

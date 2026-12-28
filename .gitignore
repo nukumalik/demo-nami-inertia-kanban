@@ -1,0 +1,12 @@
+/target
+.nami/
+*.out
+data/
+public/
+frontend/node_modules/
+frontend/dist/
+nami-kanban
+nami-kanban-debug
+
+.env
+frontend/tsconfig.tsbuildinfo

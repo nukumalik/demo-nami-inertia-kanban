@@ -1,0 +1,7 @@
+[package]
+name = "nami-inertia-kanban"
+version = "0.1.0"
+entry = "main.nm"
+edition = "2027"
+
+[dependencies]
