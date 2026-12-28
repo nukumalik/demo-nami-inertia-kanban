@@ -16,6 +16,19 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       input: "src/main.tsx",
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/react") || id.includes("node_modules/scheduler")) {
+            return "vendor-react"
+          }
+          if (id.includes("node_modules/@radix-ui")) {
+            return "vendor-radix"
+          }
+          if (id.includes("node_modules/@dnd-kit")) {
+            return "vendor-dnd"
+          }
+        },
+      },
     },
   },
   server: {

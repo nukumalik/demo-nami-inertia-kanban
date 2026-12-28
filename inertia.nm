@@ -2,8 +2,9 @@ import { HttpRequest, HttpResponse, HttpHeader, html, json, redirect } from "std
 import { sha256 } from "std/crypto"
 import { read } from "std/fs"
 import { now } from "std/time"
-import { parse } from "std/json"
+import { parse, encode } from "std/json"
 import { getHeaderCI } from "./auth.nm"
+import { fastEscapeHtmlAttr, fastFilterTopLevelJson } from "./db.nm"
 
 export type AssetTags = {
   version: string
@@ -119,26 +120,7 @@ export function loadManifestAssets(manifestPath: string): AssetTags {
 }
 
 export function escapeHtmlAttr(s: string): string {
-  let out = ""
-  let i = 0
-  while (i < s.length) {
-    const ch = s.slice(i, i + 1)
-    if (ch == "&") {
-      out = out + "&amp;"
-    } else if (ch == "\"") {
-      out = out + "&quot;"
-    } else if (ch == "'") {
-      out = out + "&#39;"
-    } else if (ch == "<") {
-      out = out + "&lt;"
-    } else if (ch == ">") {
-      out = out + "&gt;"
-    } else {
-      out = out + ch
-    }
-    i = i + 1
-  }
-  return out
+  return fastEscapeHtmlAttr(s)
 }
 
 export function buildHtmlShell(pageJson: string, assets: AssetTags): string {
@@ -177,12 +159,11 @@ ${scriptTag}</body>
 </html>`
 }
 
-export function filterPartialPropsJson(fullPropsJson: string, allowedKeys: string[]): string {
-  // Simple top-level key filter via string parsing if needed; fallback returns full props JSON
-  if (allowedKeys.length == 0) {
+export function filterPartialPropsJson(fullPropsJson: string, allowedKeysCsv: string): string {
+  if (allowedKeysCsv == "") {
     return fullPropsJson
   }
-  return fullPropsJson
+  return fastFilterTopLevelJson(fullPropsJson, allowedKeysCsv)
 }
 
 export function inertiaRespond(
@@ -220,11 +201,13 @@ export function inertiaRespond(
   const partialData = getHeaderCI(req, "x-inertia-partial-data")
   let finalPropsJson = propsJson
   if (isInertia && partialComp == component && partialData != "") {
-    const keys = partialData.split(",")
-    finalPropsJson = filterPartialPropsJson(propsJson, keys)
+    finalPropsJson = filterPartialPropsJson(propsJson, partialData)
   }
 
-  const pageJson = `{"component":"${component}","props":${finalPropsJson},"url":"${urlPath}","version":"${assets.version}"}`
+  const compJson = encode(component)
+  const urlJson = encode(urlPath)
+  const verJson = encode(assets.version)
+  const pageJson = `{"component":${compJson},"props":${finalPropsJson},"url":${urlJson},"version":${verJson}}`
 
   if (isInertia) {
     const base = json(200, pageJson)

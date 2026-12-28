@@ -1,8 +1,8 @@
 # Benchmark Report — NamiFlow (`nami-inertia-kanban`)
 
-- **Generated (UTC):** `2026-12-28 07:26:30 UTC`
+- **Generated (UTC):** `2026-12-28 07:31:35 UTC`
 - **Git Commit:** `20860f0`
-- **Mode:** `full` (`duration=8s`, `concurrency=24`, load tool: `oha`)
+- **Mode:** `quick` (`duration=3s`, `concurrency=8`, load tool: `wrk`)
 
 ## Environment
 
@@ -20,25 +20,25 @@
 
 | Metric | Value |
 | --- | --- |
-| Release binary (`nami-kanban`) | 204.15 KiB (209,048 B) |
-| Total `public/` assets | 770.36 KiB (788,851 B) |
-| Main JS bundle (`assets/main-CgmRX45A.js`) | 737.08 KiB (754,774 B) |
-| Tailwind CSS bundle(s) | `assets/main-vV3poXTy.css` (33.10 KiB (33,891 B)) |
-| Cold start to `GET /health` 200 | `29.98 ms` |
-| RSS idle | `4,208 KiB (4.11 MiB)` |
-| RSS after load | `5,212 KiB (5.09 MiB)` |
-| RSS delta | `+1,004 KiB (+0.98 MiB)` |
+| Release binary (`nami-kanban`) | 216.52 KiB (221,720 B) |
+| Total `public/` assets | 768.19 KiB (786,623 B) |
+| Main JS bundle (`assets/main-DF37hmk7.js`) | 330.28 KiB (338,202 B) (gzip: 105.40 KiB (107,930 B)) |
+| Tailwind CSS bundle(s) | `assets/main-vV3poXTy.css` (33.10 KiB (33,891 B), gzip: 6.79 KiB (6,949 B)) |
+| Cold start to `GET /health` 200 | `28.85 ms` |
+| RSS idle | `4,760 KiB (4.65 MiB)` |
+| RSS after load | `5,240 KiB (5.12 MiB)` |
+| RSS delta | `+480 KiB (+0.47 MiB)` |
 | Graceful `SIGTERM` shutdown | `PASS` |
 
 ## Load Test Results (5 Paths)
 
 | Path | Method | Expected | RPS | p50 (ms) | p95 (ms) | p99 (ms) | Errors | Error Rate |
 | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Static JS Bundle (`/assets/main-CgmRX45A.js`) | `GET` | `200` | 3,820.0 | 5.83 | 7.33 | 12.95 | 1/30548 | 0.00% |
-| Board Initial HTML (`/board`) | `GET` | `200` | 2,942.7 | 7.86 | 9.79 | 16.01 | 1/23522 | 0.00% |
-| Board Inertia XHR (`/board`) | `GET` | `200` | 9,145.5 | 2.60 | 3.19 | 5.31 | 1/73159 | 0.00% |
-| Board Partial Reload (`/board`) | `GET` | `200` | 9,373.0 | 2.29 | 3.15 | 5.38 | 1/74979 | 0.00% |
-| Issue PATCH (SQLite + CSRF) (`/issues/7`) | `PATCH` | `303` | 4,269.3 | 5.30 | 7.77 | 11.19 | 1/34139 | 0.00% |
+| Static JS Bundle (`/assets/main-DF37hmk7.js`) | `GET` | `200` | 813.6 | 9.06 | 18.91 | 22.99 | 0/2446 | 0.00% |
+| Board Initial HTML (`/board`) | `GET` | `200` | 12,868.8 | 0.58 | 0.99 | 1.22 | 0/39894 | 0.00% |
+| Board Inertia XHR (`/board`) | `GET` | `200` | 9,717.0 | 0.78 | 1.41 | 2.08 | 0/30116 | 0.00% |
+| Board Partial Reload (`/board`) | `GET` | `200` | 3,758.7 | 1.46 | 8.94 | 15.59 | 0/11337 | 0.00% |
+| Issue PATCH (SQLite + CSRF) (`/issues/7`) | `PATCH` | `303` | 6,652.4 | 1.00 | 5.04 | 13.69 | 0/20021 | 0.00% |
 
 ## Memory Safety (`--with-asan`)
 

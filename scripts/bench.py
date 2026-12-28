@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import gzip
 import hashlib
 import http.cookiejar
 import json
@@ -51,6 +52,8 @@ class BenchResult:
     total_requests: int
     errors: int
     note: str = ""
+    status_dist: str = ""
+    error_dist: str = ""
 
 
 def run_cmd(
@@ -166,6 +169,12 @@ def dir_size_bytes(path: Path) -> int:
     if not path.exists():
         return 0
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def file_gzip_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return len(gzip.compress(path.read_bytes(), compresslevel=9))
 
 
 def format_bytes(n: int) -> str:
@@ -371,12 +380,21 @@ def run_oha_bench(
     summary = data.get("summary", {})
     lat = data.get("latencyPercentiles", {})
     dist = data.get("statusCodeDistribution", {})
+    err_dist = data.get("errorDistribution", {})
 
     total_ok = int(dist.get(str(expected_status), 0))
-    total_all = sum(int(v) for v in dist.values()) + int(len(data.get("errorDistribution", {})))
+    total_err_dist = sum(int(v) for v in err_dist.values()) if isinstance(err_dist, dict) else 0
+    total_all = sum(int(v) for v in dist.values()) + total_err_dist
     total_all = max(total_all, total_ok)
     errors = max(0, total_all - total_ok)
     err_rate = (errors / total_all * 100.0) if total_all > 0 else 100.0
+
+    status_summary = ", ".join(f"{k}: {v}" for k, v in sorted(dist.items())) if dist else "none"
+    error_summary = (
+        ", ".join(f"{k}: {v}" for k, v in sorted(err_dist.items()))
+        if isinstance(err_dist, dict) and err_dist
+        else "none"
+    )
 
     # oha JSON percentiles are in seconds
     return BenchResult(
@@ -392,6 +410,8 @@ def run_oha_bench(
         error_rate_pct=err_rate,
         total_requests=total_all,
         errors=errors,
+        status_dist=status_summary,
+        error_dist=error_summary,
     )
 
 
@@ -709,7 +729,8 @@ def write_report(
     public_bytes: int,
     js_file: str,
     js_bytes: int,
-    css_files: List[Tuple[str, int]],
+    js_gzip_bytes: int,
+    css_files: List[Tuple[str, int, int]],
     cold_start_ms: float,
     rss_idle_kib: Optional[int],
     rss_post_kib: Optional[int],
@@ -719,7 +740,13 @@ def write_report(
     asan_detail: str,
     versions: Dict[str, str],
 ) -> None:
-    css_summary = ", ".join(f"`{name}` ({format_bytes(sz)})" for name, sz in css_files) or "none"
+    css_summary = (
+        ", ".join(
+            f"`{name}` ({format_bytes(sz)}, gzip: {format_bytes(gz)})"
+            for name, sz, gz in css_files
+        )
+        or "none"
+    )
     idle_str = f"{rss_idle_kib:,} KiB ({rss_idle_kib / 1024:.2f} MiB)" if rss_idle_kib is not None else "n/a"
     post_str = f"{rss_post_kib:,} KiB ({rss_post_kib / 1024:.2f} MiB)" if rss_post_kib is not None else "n/a"
     delta_str = (
@@ -755,7 +782,7 @@ def write_report(
         "| --- | --- |",
         f"| Release binary (`nami-kanban`) | {format_bytes(binary_bytes)} |",
         f"| Total `public/` assets | {format_bytes(public_bytes)} |",
-        f"| Main JS bundle (`{js_file}`) | {format_bytes(js_bytes)} |",
+        f"| Main JS bundle (`{js_file}`) | {format_bytes(js_bytes)} (gzip: {format_bytes(js_gzip_bytes)}) |",
         f"| Tailwind CSS bundle(s) | {css_summary} |",
         f"| Cold start to `GET /health` 200 | `{cold_start_ms:.2f} ms` |",
         f"| RSS idle | `{idle_str}` |",
@@ -774,6 +801,18 @@ def write_report(
             f"{r.rps:,.1f} | {r.p50_ms:.2f} | {r.p95_ms:.2f} | {r.p99_ms:.2f} | "
             f"{r.errors}/{r.total_requests} | {r.error_rate_pct:.2f}% |"
         )
+
+    dist_rows = [r for r in results if r.status_dist or r.error_dist]
+    if dist_rows:
+        lines += [
+            "",
+            "### Status & Error Distribution (`oha`)",
+            "",
+            "| Path | Status Codes | Errors |",
+            "| --- | --- | --- |",
+        ]
+        for r in dist_rows:
+            lines.append(f"| {r.name} | `{r.status_dist}` | `{r.error_dist}` |")
 
     lines += [
         "",
@@ -834,8 +873,9 @@ def main() -> int:
     binary_bytes = BINARY_PATH.stat().st_size
     public_bytes = dir_size_bytes(PUBLIC_DIR)
     js_bytes = (PUBLIC_DIR / js_file).stat().st_size if (PUBLIC_DIR / js_file).exists() else 0
+    js_gzip_bytes = file_gzip_bytes(PUBLIC_DIR / js_file)
     css_files = [
-        (rel, (PUBLIC_DIR / rel).stat().st_size)
+        (rel, (PUBLIC_DIR / rel).stat().st_size, file_gzip_bytes(PUBLIC_DIR / rel))
         for rel in css_files_rel
         if (PUBLIC_DIR / rel).exists()
     ]
@@ -964,6 +1004,7 @@ def main() -> int:
         public_bytes=public_bytes,
         js_file=js_file,
         js_bytes=js_bytes,
+        js_gzip_bytes=js_gzip_bytes,
         css_files=css_files,
         cold_start_ms=cold_start_ms,
         rss_idle_kib=rss_idle,

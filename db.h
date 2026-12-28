@@ -729,4 +729,174 @@ static inline int nami_fs_write_commit(const char* path) {
     return (wrote == nami_fs_bin_len) ? 0 : -1;
 }
 
+static inline const char* nami_escape_html_attr(const char* s) {
+    static char* last_buf = NULL;
+    free(last_buf);
+    last_buf = NULL;
+    if (!s) return "";
+    size_t slen = strlen(s);
+    if (slen == 0) return "";
+    size_t out_len = 0;
+    for (size_t i = 0; i < slen; i++) {
+        char c = s[i];
+        if (c == '&') out_len += 5;       /* &amp; */
+        else if (c == '"') out_len += 6;  /* &quot; */
+        else if (c == '\'') out_len += 5; /* &#39; */
+        else if (c == '<') out_len += 4;  /* &lt; */
+        else if (c == '>') out_len += 4;  /* &gt; */
+        else out_len += 1;
+    }
+    last_buf = (char*)malloc(out_len + 1);
+    if (!last_buf) return "";
+    char* w = last_buf;
+    for (size_t i = 0; i < slen; i++) {
+        char c = s[i];
+        if (c == '&') { memcpy(w, "&amp;", 5); w += 5; }
+        else if (c == '"') { memcpy(w, "&quot;", 6); w += 6; }
+        else if (c == '\'') { memcpy(w, "&#39;", 5); w += 5; }
+        else if (c == '<') { memcpy(w, "&lt;", 4); w += 4; }
+        else if (c == '>') { memcpy(w, "&gt;", 4); w += 4; }
+        else { *w++ = c; }
+    }
+    *w = '\0';
+    return last_buf;
+}
+
+static inline int nami_csv_has_key(const char* csv, const char* key, size_t klen) {
+    if (!csv || !key || klen == 0) return 0;
+    const char* p = csv;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+        const char* start = p;
+        while (*p && *p != ',') p++;
+        const char* end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if ((size_t)(end - start) == klen && memcmp(start, key, klen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline const char* nami_skip_ws(const char* p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+static inline const char* nami_scan_json_string(const char* p) {
+    if (*p != '"') return NULL;
+    p++;
+    while (*p) {
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0') return NULL;
+            p++;
+        } else if (*p == '"') {
+            return p + 1;
+        } else {
+            p++;
+        }
+    }
+    return NULL;
+}
+
+static inline const char* nami_scan_json_value(const char* p) {
+    p = nami_skip_ws(p);
+    if (*p == '"') return nami_scan_json_string(p);
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') {
+                p = nami_scan_json_string(p);
+                if (!p) return NULL;
+                continue;
+            }
+            if (*p == '{' || *p == '[') depth++;
+            else if (*p == '}' || *p == ']') {
+                depth--;
+                if (depth == 0) return p + 1;
+            }
+            p++;
+        }
+        return NULL;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return p;
+}
+
+static inline const char* nami_json_filter_top_level(const char* json, const char* csv_keys) {
+    static char* last_buf = NULL;
+    free(last_buf);
+    last_buf = NULL;
+    if (!json || !csv_keys || csv_keys[0] == '\0') return json ? json : "{}";
+
+    const char* p = nami_skip_ws(json);
+    if (*p != '{') return json;
+    p++;
+
+    size_t len = 0, cap = 0;
+    nami_kb_raw_append(&last_buf, &len, &cap, "{");
+    int first = 1;
+
+    while (*p) {
+        p = nami_skip_ws(p);
+        if (*p == '}') {
+            nami_kb_raw_append(&last_buf, &len, &cap, "}");
+            return last_buf ? last_buf : "{}";
+        }
+        if (*p != '"') {
+            return json; /* invalid JSON -> safe fallback */
+        }
+        const char* key_start = p + 1;
+        const char* key_end_quote = nami_scan_json_string(p);
+        if (!key_end_quote) return json;
+        size_t klen = (size_t)((key_end_quote - 1) - key_start);
+
+        p = nami_skip_ws(key_end_quote);
+        if (*p != ':') return json;
+        p = nami_skip_ws(p + 1);
+
+        const char* val_start = p;
+        const char* val_end = nami_scan_json_value(val_start);
+        if (!val_end) return json;
+
+        if (nami_csv_has_key(csv_keys, key_start, klen)) {
+            if (!first) nami_kb_raw_append(&last_buf, &len, &cap, ",");
+            first = 0;
+            size_t entry_len = (size_t)(key_end_quote - (key_start - 1));
+            size_t val_len = (size_t)(val_end - val_start);
+            size_t need = len + entry_len + 1 + val_len + 2;
+            if (need > cap) {
+                size_t ncap = (cap == 0) ? 256 : cap;
+                while (ncap < need) ncap *= 2;
+                char* nb = (char*)realloc(last_buf, ncap);
+                if (!nb) return json;
+                last_buf = nb;
+                cap = ncap;
+            }
+            memcpy(last_buf + len, key_start - 1, entry_len);
+            len += entry_len;
+            last_buf[len++] = ':';
+            memcpy(last_buf + len, val_start, val_len);
+            len += val_len;
+            last_buf[len] = '\0';
+        }
+
+        p = nami_skip_ws(val_end);
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p == '}') {
+            nami_kb_raw_append(&last_buf, &len, &cap, "}");
+            return last_buf ? last_buf : "{}";
+        }
+        return json;
+    }
+    return json;
+}
+
 #endif /* NAMI_KANBAN_DB_H */

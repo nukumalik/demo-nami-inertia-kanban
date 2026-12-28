@@ -26,6 +26,8 @@ extern "C" {
   function nami_fs_write_begin(): void
   function nami_fs_write_push(b: int): int
   function nami_fs_write_commit(path: string): int
+  function nami_escape_html_attr(s: string): string
+  function nami_json_filter_top_level(json: string, csv_keys: string): string
 }
 
 export function fsMkdirP(path: string): int {
@@ -54,6 +56,14 @@ export function fsWritePush(b: int): int {
 
 export function fsWriteCommit(path: string): int {
   return nami_fs_write_commit(path)
+}
+
+export function fastEscapeHtmlAttr(s: string): string {
+  return nami_escape_html_attr(s)
+}
+
+export function fastFilterTopLevelJson(jsonStr: string, csvKeys: string): string {
+  return nami_json_filter_top_level(jsonStr, csvKeys)
 }
 
 export function dbOpen(path: string): int {
