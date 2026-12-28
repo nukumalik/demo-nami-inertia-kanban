@@ -347,12 +347,14 @@ def run_oha_bench(
     cmd = [
         "oha",
         "--no-tui",
-        "--json",
+        "--output-format",
+        "json",
         "-z",
         f"{duration_s}s",
         "-c",
         str(concurrency),
-        "--disable-redirects",
+        "--redirect",
+        "0",
         "-m",
         method,
     ]
